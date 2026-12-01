@@ -274,6 +274,31 @@ export async function fetchCloudRoster(): Promise<{ classrooms: Classroom[]; stu
   }
 }
 
+function buildStudentUpsertStatement(student: Student) {
+  return {
+    sql: `INSERT INTO students (id, classroom_id, classroom_name, roll_number, name, avatar_color, notes, active, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            classroom_id = excluded.classroom_id,
+            classroom_name = excluded.classroom_name,
+            name = excluded.name,
+            avatar_color = excluded.avatar_color,
+            notes = excluded.notes,
+            active = excluded.active`,
+    args: [
+      student.id,
+      student.classroomId,
+      student.classroomName || null,
+      0,
+      student.name.trim(),
+      student.avatarColor || null,
+      student.notes || null,
+      student.active ? 1 : 0,
+      student.createdAt || new Date().toISOString(),
+    ],
+  };
+}
+
 export async function saveStudentToCloud(
   student: Student
 ): Promise<{ success: boolean; error?: string }> {
@@ -281,21 +306,7 @@ export async function saveStudentToCloud(
   if (!turso) return { success: false, error: 'Turso client not connected.' };
 
   try {
-    await turso.execute({
-      sql: `INSERT OR REPLACE INTO students (id, classroom_id, classroom_name, roll_number, name, avatar_color, notes, active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        student.id,
-        student.classroomId,
-        student.classroomName || null,
-        0,
-        student.name.trim(),
-        student.avatarColor || null,
-        student.notes || null,
-        student.active ? 1 : 0,
-        student.createdAt || new Date().toISOString(),
-      ],
-    });
+    await turso.execute(buildStudentUpsertStatement(student));
     return { success: true };
   } catch (err: any) {
     console.error('Failed to save student to Turso:', err);
@@ -308,8 +319,9 @@ export async function deleteStudentFromCloud(id: string): Promise<{ success: boo
   if (!turso) return { success: false, error: 'Turso client not connected.' };
 
   try {
+    // Soft-delete (active = 0) preserves historical observations and prevents legacy clients from resurrecting removed students.
     await turso.execute({
-      sql: `DELETE FROM students WHERE id = ?`,
+      sql: `UPDATE students SET active = 0 WHERE id = ?`,
       args: [id],
     });
     return { success: true };
@@ -337,21 +349,7 @@ export async function syncRosterToCloud(
     }
 
     for (const s of students) {
-      statements.push({
-        sql: `INSERT OR REPLACE INTO students (id, classroom_id, classroom_name, roll_number, name, avatar_color, notes, active, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          s.id,
-          s.classroomId,
-          s.classroomName || null,
-          0,
-          s.name.trim(),
-          s.avatarColor || null,
-          s.notes || null,
-          s.active ? 1 : 0,
-          s.createdAt || new Date().toISOString(),
-        ],
-      });
+      statements.push(buildStudentUpsertStatement(s));
     }
 
     // Process in batches of 50 to avoid request payload limits

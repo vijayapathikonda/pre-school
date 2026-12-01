@@ -86,7 +86,7 @@ const staffList = [
   {
     id: 'staff_11',
     name: 'Anusha',
-    email: 'anushashamanth09@gmail.com',
+    email: 'anushashamanth21@gmail.com',
     role: 'Teacher',
     assigned_classes: 'Nursery Shourya',
   },

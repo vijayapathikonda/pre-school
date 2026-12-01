@@ -1,7 +1,13 @@
 import Dexie, { Table } from 'dexie';
 import { Student, DailyObservation, Classroom, SchoolHoliday } from '../types/observation';
 import { REAL_CLASSROOMS, REAL_STUDENTS } from './sampleData';
-import { syncObservationToCloud, syncRosterToCloud, fetchCloudRoster } from './tursoClient';
+import {
+  syncObservationToCloud,
+  syncRosterToCloud,
+  fetchCloudRoster,
+  saveStudentToCloud,
+  deleteStudentFromCloud,
+} from './tursoClient';
 
 export interface AppSetting {
   key: string;
@@ -195,11 +201,12 @@ export async function importStudentsFromRows(
   if (newStudents.length > 0) {
     await db.students.bulkAdd(newStudents);
     const allClassrooms = await db.classrooms.toArray();
-    const allStudents = await db.students.toArray();
-    try {
-      await syncRosterToCloud(allClassrooms, allStudents);
-    } catch (err) {
-      console.warn('Sync roster to cloud notice after import:', err);
+    const res = await syncRosterToCloud(allClassrooms, newStudents);
+    if (!res.success) {
+      for (const s of newStudents) {
+        await queuePendingStudentOp(s.id, 'upsert');
+      }
+      console.warn('Sync roster to cloud queued after import:', res.error);
     }
   }
 
@@ -261,4 +268,143 @@ export async function syncUnsyncedObservations(): Promise<number> {
     return 0;
   }
 }
+
+interface PendingStudentOp {
+  id: string;
+  op: 'upsert' | 'delete';
+}
+
+const PENDING_STUDENT_OPS_KEY = 'pending_student_ops';
+
+async function getPendingStudentOps(): Promise<PendingStudentOp[]> {
+  const entry = await db.settings.get(PENDING_STUDENT_OPS_KEY);
+  return Array.isArray(entry?.value) ? entry.value : [];
+}
+
+async function setPendingStudentOps(ops: PendingStudentOp[]): Promise<void> {
+  await db.settings.put({ key: PENDING_STUDENT_OPS_KEY, value: ops });
+}
+
+async function queuePendingStudentOp(id: string, op: 'upsert' | 'delete'): Promise<void> {
+  const ops = await getPendingStudentOps();
+  const filtered = ops.filter((item) => item.id !== id);
+  filtered.push({ id, op });
+  await setPendingStudentOps(filtered);
+}
+
+async function clearPendingStudentOp(id: string): Promise<void> {
+  const ops = await getPendingStudentOps();
+  const filtered = ops.filter((item) => item.id !== id);
+  if (filtered.length !== ops.length) {
+    await setPendingStudentOps(filtered);
+  }
+}
+
+/**
+ * Flush any offline student additions, edits, or deletions queued on this device.
+ */
+export async function flushPendingStudentOps(): Promise<void> {
+  const ops = await getPendingStudentOps();
+  if (ops.length === 0) return;
+
+  const remaining: PendingStudentOp[] = [];
+  for (const item of ops) {
+    if (item.op === 'delete') {
+      const res = await deleteStudentFromCloud(item.id);
+      if (!res.success) remaining.push(item);
+    } else {
+      const student = await db.students.get(item.id);
+      if (!student) continue;
+      const res = await saveStudentToCloud(student);
+      if (!res.success) remaining.push(item);
+    }
+  }
+
+  await setPendingStudentOps(remaining);
+}
+
+/**
+ * Save (add or edit) a student locally and sync to Turso Cloud, queueing offline if unreachable.
+ */
+export async function saveStudentWithSync(
+  student: Student
+): Promise<{ synced: boolean; error?: string }> {
+  await db.students.put(student);
+  const res = await saveStudentToCloud(student);
+  if (res.success) {
+    await clearPendingStudentOp(student.id);
+    return { synced: true };
+  }
+  await queuePendingStudentOp(student.id, 'upsert');
+  return { synced: false, error: res.error };
+}
+
+/**
+ * Soft-delete a student locally and in Turso Cloud, queueing offline if unreachable.
+ */
+export async function deleteStudentWithSync(
+  id: string
+): Promise<{ synced: boolean; error?: string }> {
+  const existing = await db.students.get(id);
+  if (existing) {
+    await db.students.put({ ...existing, active: false });
+  }
+  const res = await deleteStudentFromCloud(id);
+  if (res.success) {
+    await clearPendingStudentOp(id);
+    return { synced: true };
+  }
+  await queuePendingStudentOp(id, 'delete');
+  return { synced: false, error: res.error };
+}
+
+/**
+ * Reconcile local Dexie roster with authoritative Turso Cloud roster without resurrecting deleted students.
+ */
+export async function syncRosterFromCloud(): Promise<{
+  classrooms: Classroom[];
+  students: Student[];
+} | null> {
+  await flushPendingStudentOps();
+
+  const cloudRoster = await fetchCloudRoster();
+  if (!cloudRoster || cloudRoster.students.length === 0) {
+    return null;
+  }
+
+  const remainingOps = await getPendingStudentOps();
+  const pendingIds = new Set(remainingOps.map((o) => o.id));
+
+  if (cloudRoster.classrooms.length > 0) {
+    const cloudClassIds = new Set(cloudRoster.classrooms.map((c) => c.id));
+    const localClassrooms = await db.classrooms.toArray();
+    const staleClassIds = localClassrooms
+      .filter((c) => !cloudClassIds.has(c.id))
+      .map((c) => c.id);
+    if (staleClassIds.length > 0) {
+      await db.classrooms.bulkDelete(staleClassIds);
+    }
+    await db.classrooms.bulkPut(cloudRoster.classrooms);
+  }
+
+  const cloudStudentIds = new Set(cloudRoster.students.map((s) => s.id));
+  const localStudents = await db.students.toArray();
+  const staleStudentIds = localStudents
+    .filter((ls) => !cloudStudentIds.has(ls.id) && !pendingIds.has(ls.id))
+    .map((ls) => ls.id);
+  if (staleStudentIds.length > 0) {
+    await db.students.bulkDelete(staleStudentIds);
+  }
+
+  // Apply cloud students, preserving any records that still have unsent local changes
+  const cloudStudentsToApply = cloudRoster.students.filter((cs) => !pendingIds.has(cs.id));
+  if (cloudStudentsToApply.length > 0) {
+    await db.students.bulkPut(cloudStudentsToApply);
+  }
+
+  const latestClassrooms = await db.classrooms.toArray();
+  const activeStudents = await db.students.filter((s) => s.active).toArray();
+  return { classrooms: latestClassrooms, students: activeStudents };
+}
+
 

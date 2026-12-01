@@ -89,9 +89,9 @@ export const TEACHER_WHITELIST: Record<string, TeacherProfile> = {
     assignedClasses: ['nursery_satya'],
     defaultClassId: 'nursery_satya',
   },
-  'anushashamanth09@gmail.com': {
+  'anushashamanth21@gmail.com': {
     name: 'Anusha',
-    email: 'anushashamanth09@gmail.com',
+    email: 'anushashamanth21@gmail.com',
     role: 'Teacher',
     assignedClasses: ['nursery_shourya'],
     defaultClassId: 'nursery_shourya',

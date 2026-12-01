@@ -1,14 +1,18 @@
 import React, { useState } from 'react';
 import { Student, Classroom } from '../../types/observation';
-import { db, resetToPragathiRoster } from '../../db/schema';
+import {
+  resetToPragathiRoster,
+  saveStudentWithSync,
+  deleteStudentWithSync,
+} from '../../db/schema';
 import { ExcelImportModal } from './ExcelImportModal';
 import { downloadFile } from '../../db/exportImport';
-import { saveStudentToCloud, deleteStudentFromCloud } from '../../db/tursoClient';
 import * as XLSX from 'xlsx';
 import {
   UserPlus,
   Search,
   Trash2,
+  Edit2,
   FileSpreadsheet,
   Download,
   CheckCircle2,
@@ -37,13 +41,16 @@ export const StudentList: React.FC<StudentListProps> = ({
   const [showAddModal, setShowAddModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
 
-  // New student form state
+  // Student add/edit form state
+  const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [newStudentName, setNewStudentName] = useState('');
   const [newClassroomId, setNewClassroomId] = useState(
     classrooms.find((c) => c.id === selectedClassroomId)?.id || classrooms[0]?.id || ''
   );
   const [newNotes, setNewNotes] = useState('');
   const [selectedColor, setSelectedColor] = useState('bg-indigo-600');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
   const AVATAR_PALETTE = [
@@ -63,57 +70,109 @@ export const StudentList: React.FC<StudentListProps> = ({
     return matchesClass && matchesSearch;
   });
 
-  const handleAddStudent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newStudentName.trim()) return;
-
-    const classroom = classrooms.find((c) => c.id === newClassroomId) || classrooms[0];
-    const newStudent: Student = {
-      id: `std_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-      name: newStudentName.trim(),
-      classroomId: classroom.id,
-      classroomName: classroom.name,
-      avatarColor: selectedColor,
-      notes: newNotes.trim() || undefined,
-      active: true,
-      createdAt: new Date().toISOString(),
-    };
-
-    // 1. Put into local Dexie store
-    await db.students.put(newStudent);
-
-    // 2. Persist directly to Turso Cloud
-    try {
-      await saveStudentToCloud(newStudent);
-    } catch (err) {
-      console.warn('Turso save error:', err);
-    }
-
-    setShowAddModal(false);
+  const openAddModal = () => {
+    setEditingStudent(null);
     setNewStudentName('');
     setNewNotes('');
+    setSelectedColor('bg-indigo-600');
+    setFormError(null);
+    setNewClassroomId(
+      selectedClassroomId !== 'ALL' && classrooms.some((c) => c.id === selectedClassroomId)
+        ? selectedClassroomId
+        : classrooms[0]?.id || ''
+    );
+    setShowAddModal(true);
+  };
 
-    // 3. Switch active view to the classroom where student was enrolled
-    if (onClassroomChange) {
-      onClassroomChange(classroom.id);
+  const openEditModal = (student: Student) => {
+    setEditingStudent(student);
+    setNewStudentName(student.name);
+    setNewClassroomId(student.classroomId);
+    setNewNotes(student.notes || '');
+    setSelectedColor(student.avatarColor || 'bg-indigo-600');
+    setFormError(null);
+    setShowAddModal(true);
+  };
+
+  const handleSaveStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = newStudentName.trim();
+    if (!trimmedName || isSubmitting) return;
+
+    const classroom = classrooms.find((c) => c.id === newClassroomId) || classrooms[0];
+    if (!classroom) return;
+
+    const normalizedTarget = trimmedName.toLowerCase();
+    const duplicate = students.find(
+      (s) =>
+        s.id !== editingStudent?.id &&
+        s.classroomId === classroom.id &&
+        s.name.trim().toLowerCase() === normalizedTarget
+    );
+    if (duplicate) {
+      setFormError(`"${duplicate.name}" is already enrolled in ${classroom.name}.`);
+      return;
     }
 
-    onRefreshRoster();
-    setMessage(`Successfully onboarded ${newStudent.name} into ${classroom.name}!`);
-    setTimeout(() => setMessage(null), 3500);
+    setIsSubmitting(true);
+    setFormError(null);
+
+    try {
+      const studentToSave: Student = editingStudent
+        ? {
+            ...editingStudent,
+            name: trimmedName,
+            classroomId: classroom.id,
+            classroomName: classroom.name,
+            avatarColor: selectedColor,
+            notes: newNotes.trim() || undefined,
+            active: true,
+          }
+        : {
+            id: `std_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+            name: trimmedName,
+            classroomId: classroom.id,
+            classroomName: classroom.name,
+            avatarColor: selectedColor,
+            notes: newNotes.trim() || undefined,
+            active: true,
+            createdAt: new Date().toISOString(),
+          };
+
+      const res = await saveStudentWithSync(studentToSave);
+
+      setShowAddModal(false);
+      setEditingStudent(null);
+      setNewStudentName('');
+      setNewNotes('');
+
+      if (onClassroomChange) {
+        onClassroomChange(classroom.id);
+      }
+
+      onRefreshRoster();
+      const actionVerb = editingStudent ? 'Updated' : 'Onboarded';
+      setMessage(
+        res.synced
+          ? `${actionVerb} ${studentToSave.name} in ${classroom.name} and synced to cloud!`
+          : `${actionVerb} ${studentToSave.name} locally (offline — will sync to cloud automatically).`
+      );
+      setTimeout(() => setMessage(null), 4000);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleDeleteStudent = async (id: string, name: string) => {
     if (confirm(`Remove student "${name}" from roster?`)) {
-      await db.students.delete(id);
-      try {
-        await deleteStudentFromCloud(id);
-      } catch (err) {
-        console.warn('Turso delete error:', err);
-      }
+      const res = await deleteStudentWithSync(id);
       onRefreshRoster();
-      setMessage(`Removed ${name} from roster.`);
-      setTimeout(() => setMessage(null), 2500);
+      setMessage(
+        res.synced
+          ? `Removed ${name} from roster and synced to cloud.`
+          : `Removed ${name} locally (offline — will sync removal to cloud automatically).`
+      );
+      setTimeout(() => setMessage(null), 3500);
     }
   };
 
@@ -265,14 +324,7 @@ export const StudentList: React.FC<StudentListProps> = ({
 
         {isAdmin && (
           <button
-            onClick={() => {
-              setNewClassroomId(
-                selectedClassroomId !== 'ALL' && classrooms.some((c) => c.id === selectedClassroomId)
-                  ? selectedClassroomId
-                  : classrooms[0]?.id || ''
-              );
-              setShowAddModal(true);
-            }}
+            onClick={openAddModal}
             className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center space-x-1.5 shadow-xs transition-colors shrink-0"
           >
             <UserPlus className="w-4 h-4" />
@@ -322,6 +374,13 @@ export const StudentList: React.FC<StudentListProps> = ({
                 {isAdmin && (
                   <div className="flex items-center space-x-1 shrink-0">
                     <button
+                      onClick={() => openEditModal(student)}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors"
+                      title="Edit Student"
+                    >
+                      <Edit2 className="w-4 h-4" />
+                    </button>
+                    <button
                       onClick={() => handleDeleteStudent(student.id, student.name)}
                       className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
                       title="Remove Student"
@@ -336,14 +395,26 @@ export const StudentList: React.FC<StudentListProps> = ({
         </div>
       </div>
 
-      {/* Single Student Onboarding Form Modal */}
+      {/* Student Onboarding / Edit Form Modal */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-5 border border-slate-200">
-            <h3 className="text-sm font-bold text-slate-900 mb-1">Student Onboarding Form</h3>
-            <p className="text-xs text-slate-500 mb-4">Enroll an individual child into a classroom</p>
+            <h3 className="text-sm font-bold text-slate-900 mb-1">
+              {editingStudent ? 'Edit Student Details' : 'Student Onboarding Form'}
+            </h3>
+            <p className="text-xs text-slate-500 mb-4">
+              {editingStudent
+                ? 'Update student name, classroom, or notes'
+                : 'Enroll an individual child into a classroom'}
+            </p>
 
-            <form onSubmit={handleAddStudent} className="space-y-3.5">
+            {formError && (
+              <div className="mb-3 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                {formError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveStudent} className="space-y-3.5">
               <div>
                 <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
                   Child Full Name *
@@ -412,16 +483,26 @@ export const StudentList: React.FC<StudentListProps> = ({
               <div className="mt-5 pt-3 border-t border-slate-100 flex justify-end space-x-2">
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(false)}
-                  className="px-4 py-2 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors"
+                  onClick={() => {
+                    setShowAddModal(false);
+                    setEditingStudent(null);
+                    setFormError(null);
+                  }}
+                  disabled={isSubmitting}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-lg text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs transition-colors"
+                  disabled={isSubmitting}
+                  className="px-5 py-2 rounded-lg text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs transition-colors disabled:opacity-50"
                 >
-                  Save & Enroll Child
+                  {isSubmitting
+                    ? 'Saving...'
+                    : editingStudent
+                    ? 'Save Changes'
+                    : 'Save & Enroll Child'}
                 </button>
               </div>
             </form>

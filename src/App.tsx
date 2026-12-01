@@ -1,13 +1,11 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Classroom, Student, DailyObservation, TeacherDelegation, SchoolHoliday, isObservationComplete } from './types/observation';
-import { db, initializeDatabase, saveObservation, syncUnsyncedObservations } from './db/schema';
+import { db, initializeDatabase, saveObservation, syncUnsyncedObservations, syncRosterFromCloud } from './db/schema';
 import { 
   fetchCloudObservations, 
-  fetchCloudRoster, 
   subscribeToCloudObservations,
   fetchDelegationsForDate,
   fetchAllHolidays,
-  saveStudentToCloud,
 } from './db/tursoClient';
 import { Header } from './components/layout/Header';
 import { Navigation, TabType } from './components/layout/Navigation';
@@ -66,6 +64,18 @@ export const App: React.FC = () => {
     []
   );
 
+  const refreshCloudRoster = useCallback(async () => {
+    try {
+      const synced = await syncRosterFromCloud();
+      if (synced) {
+        setClassrooms(synced.classrooms);
+        setStudents(synced.students);
+      }
+    } catch (err) {
+      console.warn('Background roster sync notice:', err);
+    }
+  }, []);
+
   // Initialize DB and load data
   const loadData = useCallback(async () => {
     await initializeDatabase();
@@ -90,34 +100,9 @@ export const App: React.FC = () => {
 
     setReady(true);
 
-    // In background, pull master roster from cloud if connected
-    fetchCloudRoster()
-      .then(async (cloudRoster) => {
-        if (cloudRoster && cloudRoster.students.length > 0) {
-          await db.classrooms.bulkPut(cloudRoster.classrooms);
-
-          const cloudStudentIds = new Set(cloudRoster.students.map((s) => s.id));
-          const localStudents = await db.students.toArray();
-          const unsyncedStudents = localStudents.filter((ls) => !cloudStudentIds.has(ls.id));
-
-          // If any students were onboarded locally and haven't reached cloud yet, persist them to cloud
-          if (unsyncedStudents.length > 0) {
-            for (const s of unsyncedStudents) {
-              saveStudentToCloud(s).catch((err) =>
-                console.warn('Background student cloud sync notice:', err)
-              );
-            }
-          }
-
-          await db.students.bulkPut(cloudRoster.students);
-          const allMergedStudents = await db.students.filter((s) => s.active).toArray();
-
-          setClassrooms(cloudRoster.classrooms);
-          setStudents(allMergedStudents);
-        }
-      })
-      .catch((err) => console.warn('Background roster sync notice:', err));
-  }, []);
+    // In background, pull authoritative master roster from cloud without resurrecting deleted students
+    refreshCloudRoster();
+  }, [refreshCloudRoster]);
 
   useEffect(() => {
     loadData();
@@ -160,23 +145,28 @@ export const App: React.FC = () => {
     const handleAutoSync = () => {
       // 1. Push any pending offline observations from this device
       syncUnsyncedObservations().catch((e) => console.warn('Auto-sync push notice:', e));
-      // 2. Pull latest observations from Turso Cloud for active date
+      // 2. Refresh master roster (flushes queued student ops & pulls cloud updates)
+      refreshCloudRoster();
+      // 3. Pull latest observations from Turso Cloud for active date
       loadDateObservations();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleAutoSync();
+      }
     };
 
     window.addEventListener('online', handleAutoSync);
     window.addEventListener('focus', handleAutoSync);
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        handleAutoSync();
-      }
-    });
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       window.removeEventListener('online', handleAutoSync);
       window.removeEventListener('focus', handleAutoSync);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [ready, loadDateObservations]);
+  }, [ready, loadDateObservations, refreshCloudRoster]);
 
   // Fetch active teacher delegations for selectedDate
   const loadDelegations = useCallback(async () => {
@@ -378,29 +368,8 @@ export const App: React.FC = () => {
       // 1. Push any offline records created on this phone
       await syncUnsyncedObservations();
 
-      // 2. Fetch latest master roster from cloud
-      const cloudRoster = await fetchCloudRoster();
-      if (cloudRoster && cloudRoster.students.length > 0) {
-        await db.classrooms.bulkPut(cloudRoster.classrooms);
-
-        const cloudStudentIds = new Set(cloudRoster.students.map((s) => s.id));
-        const localStudents = await db.students.toArray();
-        const unsyncedStudents = localStudents.filter((ls) => !cloudStudentIds.has(ls.id));
-
-        if (unsyncedStudents.length > 0) {
-          for (const s of unsyncedStudents) {
-            saveStudentToCloud(s).catch((err) =>
-              console.warn('Manual sync student upload notice:', err)
-            );
-          }
-        }
-
-        await db.students.bulkPut(cloudRoster.students);
-        const allMergedStudents = await db.students.filter((s) => s.active).toArray();
-
-        setClassrooms(cloudRoster.classrooms);
-        setStudents(allMergedStudents);
-      }
+      // 2. Fetch latest authoritative master roster from cloud
+      await refreshCloudRoster();
 
       // 3. Fetch observations for currently selected date
       const cloudRecords = await fetchCloudObservations(selectedDate);
